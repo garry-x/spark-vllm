@@ -27,8 +27,19 @@ defaults:
   max_num_batched_tokens: 4096
   num_speculative_tokens: 4
   gpu_memory_utilization: 0.8
+  # Exact KV cache reservation: 10 GiB (10737418240 bytes).
+  # kv_cache_memory_bytes bypasses memory profiling and is NOT bound by
+  # gpu_memory_utilization. Sized at ~2.4x full-context (262144 tok/req)
+  # and ~2.1x the observed 2-week peak (27% of the previous 17.36 GiB pool).
+  kv_cache_memory_bytes: 10737418240
 
 env:
+  # Model is fully cached (49 files, 36/36 shards, no remote code).
+  # Without offline mode vLLM probes the HF Hub for a sentence-transformers
+  # config on every startup; on a slow/blocked link each attempt burns the
+  # full connect timeout with exponential-backoff retries (~5+ min stalled).
+  # No .py files and no auto_map in the checkpoint, so nothing is fetched.
+  HF_HUB_OFFLINE: "1"
   VLLM_PLE_TABLE_MEMORY: "disk"
   CUTE_DSL_ARCH: "sm_121a"
   SAFETENSORS_FAST_GPU: "1"
@@ -67,4 +78,5 @@ command: |
     --tool-call-parser qwen3_xml \
     --enable-auto-tool-choice \
     --compilation-config '{{"pass_config":{{"fuse_act_quant":true}}}}' \
-    --gpu-memory-utilization {gpu_memory_utilization}
+    --gpu-memory-utilization {gpu_memory_utilization} \
+    --kv-cache-memory-bytes {kv_cache_memory_bytes}
