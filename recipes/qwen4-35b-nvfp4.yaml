@@ -1,6 +1,6 @@
 recipe_version: "1"
 name: Qwen4-35B-A3B NVFP4
-description: Single-Spark Qwen4 serving with vision
+description: Single-Spark Qwen4 serving with vision for hermes game writing (long context, low memory)
 model: local-inference-lab/Qwen4-35B-A3B-NVFP4
 container: vllm-node
 solo_only: true
@@ -10,19 +10,29 @@ defaults:
   host: "0.0.0.0"
   port: 8000
   gpu_memory_utilization: 0.8
-  max_model_len: "auto"
+  # hermes game-writing profile: low concurrency with long code context.
+  # The explicit KV cap keeps weights + activations + KV near 76 GiB total;
+  # 14 GiB covers one full 1M-token request (~12.6 KiB/token) plus headroom.
+  max_model_len: 1048576
+  max_num_seqs: 4
+  max_num_batched_tokens: 16384
+  kv_cache_memory_bytes: 15032385536
   tensor_parallel: 1
 env:
   VLLM_USE_RUST_FRONTEND: "0"
+  HF_HUB_OFFLINE: "1"
 command: |
   vllm serve local-inference-lab/Qwen4-35B-A3B-NVFP4 \
     --host {host} \
     --port {port} \
     --tensor-parallel-size {tensor_parallel} \
     --gpu-memory-utilization {gpu_memory_utilization} \
+    --kv-cache-memory-bytes {kv_cache_memory_bytes} \
     --max-model-len {max_model_len} \
-    --max-num-seqs 4 \
-    --max-num-batched-tokens 4096 \
+    --max-num-seqs {max_num_seqs} \
+    --max-num-batched-tokens {max_num_batched_tokens} \
+    --enable-prefix-caching \
+    --enable-chunked-prefill \
     --load-format instanttensor \
     --kv-cache-dtype fp8 \
     --trust-remote-code \
