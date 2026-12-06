@@ -955,9 +955,9 @@ Examples:
         "--persist",
         action="store_true",
         dest="persist",
-        help="Create a persistent container (no --rm). Requires --name. "
-        "Container survives docker stop and can be restarted with docker start. "
-        "vLLM auto-starts on docker start.",
+        help="Create a persistent container (no --rm). Uses --name or an auto-generated "
+        "name from the recipe. Container survives docker stop and can be restarted with "
+        "docker start. vLLM auto-starts on docker start and restarts if it exits.",
     )
     launch_group.add_argument(
         "--no-china-mirror",

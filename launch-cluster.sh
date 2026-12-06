@@ -6,6 +6,7 @@ DEFAULT_CONTAINER_NAME="vllm_node"
 HF_CACHE_DIR="${HF_HOME:-$HOME/.cache/huggingface}"
 CONTAINER_WORKSPACE_DIR="/workspace"
 CONTAINER_EXEC_SCRIPT="$CONTAINER_WORKSPACE_DIR/exec-script.sh"
+PERSIST_READY_FILE="$CONTAINER_WORKSPACE_DIR/.vllm-spark-persist-ready"
 # Modify these if you want to pass additional docker args or set VLLM_SPARK_EXTRA_DOCKER_ARGS variable
 DOCKER_ARGS="-e NCCL_IGNORE_CPU_AFFINITY=1"
 # DOCKER_ARGS="$DOCKER_ARGS -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
@@ -88,8 +89,8 @@ usage() {
     echo "  --keep-entrypoint Keep the Docker image entrypoint instead of clearing it by default"
     echo "  --earlyoom      Run earlyoom as the container foreground process (install it with apt-get if missing)"
     echo "  --earlyoom-args Arguments passed to earlyoom (default: '-M 524288,102400 -s 100 -r 60')"
-    echo "  --persist       Keep container after stop; launch script becomes CMD for docker start"
-    echo "                  (requires --name --launch-script, incompatible with --earlyoom)"
+    echo "  --persist       Keep container after stop; launch script becomes CMD and restarts if it exits"
+    echo "                  (requires --launch-script, incompatible with --earlyoom; use --name to avoid collisions)"
     echo "  -d              Daemon mode (only for 'start' action)"
     echo "  --non-privileged Run in non-privileged mode (removes --privileged and --ipc=host)"
     echo "  --mem-limit-gb  Memory limit in GB (default: 110, only with --non-privileged)"
@@ -1358,6 +1359,19 @@ copy_script_to_worker() {
          rm -f $remote_tmp" || { echo "Error: docker cp to worker $worker_ip failed"; exit 1; }
 }
 
+# Mark a persist container's setup as complete so its CMD execs the launch script.
+mark_persist_ready() {
+    local node_ip="$1"; local container="$2"; local is_local="$3"
+    ensure_container_workspace "$node_ip" "$container" "$is_local" || return 1
+    if [[ "$is_local" == "true" ]]; then
+        docker exec -w / "$container" touch "$PERSIST_READY_FILE"
+    else
+        local remote_cmd
+        printf -v remote_cmd 'docker exec -w / %q touch %q' "$container" "$PERSIST_READY_FILE"
+        ssh -o BatchMode=yes -o StrictHostKeyChecking=no "$node_ip" "$remote_cmd"
+    fi
+}
+
 # Build -e KEY=VALUE flags for a given node IP (used in docker run and docker exec)
 get_env_flags() {
     local node_ip="$1"
@@ -1589,6 +1603,18 @@ start_cluster() {
         docker_resource_args="--ulimit nofile=${NOFILE_LIMIT}:${NOFILE_LIMIT} --ulimit memlock=-1:-1 --ipc=host"
     fi
     local keepalive_cmd=(sleep infinity)
+    # Persist supervisor: wait for start_cluster to finish copying the launch
+    # script and setting up the cluster, then exec the script. Running it as
+    # PID 1 means a vLLM exit terminates the container, so Docker's
+    # --restart=unless-stopped policy recreates the process tree cleanly.
+    local persist_cmd=(bash -c '
+        echo "[persist] waiting for launch script and readiness marker..." >&2
+        while [[ ! -f "$1" || ! -f "$2" ]]; do
+            sleep 1
+        done
+        echo "[persist] starting launch script: $1" >&2
+        exec bash "$1"
+    ' persist "$CONTAINER_EXEC_SCRIPT" "$PERSIST_READY_FILE")
     if [[ "$ENABLE_EARLYOOM" == "true" ]]; then
         local earlyoom_args=()
         read -r -a earlyoom_args <<< "$EARLYOOM_ARGS"
@@ -1611,13 +1637,11 @@ start_cluster() {
         done
     fi
     if [[ "$PERSIST" == "true" ]]; then
-        # Persist wrapper: run launch script if it exists, otherwise keep alive with sleep.
-        # Inline quotes are parsed by bash at script parse time (not via variable),
-        # so -c gets the full command string as a single argument.
+        # Persist wrapper: wait for the readiness marker, then exec the launch
+        # script so Docker's restart policy owns crash recovery.
         docker run $docker_caps_args $docker_resource_args \
             $(get_env_flags "$HEAD_IP") $docker_args_common \
-            "${CONTAINER_ENV_ARGS[@]}" "$IMAGE_NAME" \
-            bash -c "bash $CONTAINER_EXEC_SCRIPT 2>/dev/null || sleep infinity" || { cleanup; return 1; }
+            "${CONTAINER_ENV_ARGS[@]}" "$IMAGE_NAME" "${persist_cmd[@]}" || { cleanup; return 1; }
     else
         docker run $docker_caps_args $docker_resource_args \
             $(get_env_flags "$HEAD_IP") $docker_args_common \
@@ -1634,8 +1658,7 @@ start_cluster() {
         local docker_run_cmd="docker run $docker_caps_args $docker_resource_args $(get_env_flags "$worker") $docker_args_common"
         local remote_launch_args
         if [[ "$PERSIST" == "true" ]]; then
-            printf -v remote_launch_args '%q ' "${CONTAINER_ENV_ARGS[@]}" "$IMAGE_NAME" \
-                bash -c "bash $CONTAINER_EXEC_SCRIPT 2>/dev/null || sleep infinity"
+            printf -v remote_launch_args '%q ' "${CONTAINER_ENV_ARGS[@]}" "$IMAGE_NAME" "${persist_cmd[@]}"
         else
             printf -v remote_launch_args '%q ' "${CONTAINER_ENV_ARGS[@]}" "$IMAGE_NAME" "${keepalive_cmd[@]}"
         fi
@@ -1860,7 +1883,9 @@ if [[ "$ACTION" == "exec" && "$SOLO_MODE" == "false" && "$NO_RAY_MODE" == "false
 fi
 
 if [[ "$ACTION" == "exec" && "$PERSIST" == "true" ]]; then
-    # Persist mode: container CMD is the wrapper; command runs in background.
+    # Persist mode: the container CMD waits for a readiness marker, then execs
+    # the launch script. A vLLM exit ends PID 1 so Docker restarts the
+    # container and vLLM automatically.
 
     # Handle existing container with same name (stopped from previous persist run)
     if docker container inspect "$CONTAINER_NAME" &>/dev/null; then
@@ -1875,11 +1900,25 @@ if [[ "$ACTION" == "exec" && "$PERSIST" == "true" ]]; then
         fi
     fi
 
-    start_cluster
+    start_cluster || exit 1
     echo "Persistent container '$CONTAINER_NAME' created."
-    echo "Executing launch script in background..."
-    docker exec -d "$CONTAINER_NAME" bash -c "$COMMAND_TO_RUN >> /proc/1/fd/1 2>&1"
-    echo "vLLM starting in background. Manage with:"
+
+    # Signal workers first so no-ray peers are ready when rank 0 starts.
+    for worker in "${PEER_NODES[@]}"; do
+        if ! mark_persist_ready "$worker" "$CONTAINER_NAME" "false"; then
+            echo "Error: Failed to mark persist container ready on worker $worker." >&2
+            cleanup
+            exit 1
+        fi
+    done
+    if ! mark_persist_ready "$HEAD_IP" "$CONTAINER_NAME" "true"; then
+        echo "Error: Failed to mark persist container ready on head node $HEAD_IP." >&2
+        cleanup
+        exit 1
+    fi
+
+    echo "vLLM starts from the container command and restarts automatically if it exits."
+    echo "Manage with:"
     echo "  docker logs -f $CONTAINER_NAME"
     echo "  docker stop $CONTAINER_NAME"
     echo "  docker start $CONTAINER_NAME   (vLLM auto-restarts)"
